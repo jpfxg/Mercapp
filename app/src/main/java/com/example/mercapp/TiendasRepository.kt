@@ -271,6 +271,47 @@ class TiendasRepository {
         }
     }
 
+    suspend fun buscarTablaNutricionalPorCodigoBarrasOFF(codigoBarras: String): Map<String, String> =
+        withContext(Dispatchers.IO) {
+            val codigoLimpio = codigoBarras.filter { it.isDigit() }
+            if (codigoLimpio.length < 8) return@withContext emptyMap()
+
+            runCatching {
+                val url = "https://world.openfoodfacts.org/api/v2/product/$codigoLimpio.json?fields=product_name,nutriments,serving_size"
+                val request = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "MercApp-Android/1.0")
+                    .build()
+
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@runCatching emptyMap()
+                    val body = response.body.string()
+                    val root = JSONObject(body)
+                    if (root.optInt("status", 0) != 1) return@runCatching emptyMap()
+
+                    val productObj = root.optJSONObject("product") ?: return@runCatching emptyMap()
+                    val nutriments = productObj.optJSONObject("nutriments") ?: return@runCatching emptyMap()
+
+                    val mapa = linkedMapOf<String, String>()
+                    val kcal = nutriments.optDouble("energy-kcal_100g", Double.NaN)
+                    val prot = nutriments.optDouble("proteins_100g", Double.NaN)
+                    val carb = nutriments.optDouble("carbohydrates_100g", Double.NaN)
+                    val gras = nutriments.optDouble("fat_100g", Double.NaN)
+                    val azuc = nutriments.optDouble("sugars_100g", Double.NaN)
+                    val sodio = nutriments.optDouble("sodium_100g", Double.NaN)
+
+                    if (!kcal.isNaN()) mapa["Energía (100 g/ml)"] = "${formatearCantidadSimple(kcal)} kcal"
+                    if (!prot.isNaN()) mapa["Proteínas"] = "${formatearCantidadSimple(prot)} g"
+                    if (!carb.isNaN()) mapa["Carbohidratos"] = "${formatearCantidadSimple(carb)} g"
+                    if (!azuc.isNaN()) mapa["Azúcares"] = "${formatearCantidadSimple(azuc)} g"
+                    if (!gras.isNaN()) mapa["Grasas"] = "${formatearCantidadSimple(gras)} g"
+                    if (!sodio.isNaN()) mapa["Sodio"] = "${formatearCantidadSimple(sodio * 1000.0)} mg"
+
+                    mapa
+                }
+            }.getOrDefault(emptyMap())
+        }
+
     private fun buscarCarulla(termino: String): List<Producto> {
         val variablesJson = """{"first":16,"after":"0","sort":"score_desc","term":"$termino","selectedFacets":[{"key":"channel","value":"{\"salesChannel\":\"1\",\"regionId\":\"U1cjY2FydWxsYTU2Mw==\"}"},{"key":"locale","value":"es-CO"}]}"""
         val encodedVars = URLEncoder.encode(variablesJson, "UTF-8")

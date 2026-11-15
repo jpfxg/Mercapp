@@ -709,7 +709,7 @@ class MercadoViewModel(application: Application) : AndroidViewModel(application)
             var totalParcial = lista.sumOf { it.subtotal }
 
             for ((producto, _, _, _, cantidadNueva) in requerimientos) {
-                val idx = lista.indexOfFirst { it.producto.id == producto.id }
+                val  idx = lista.indexOfFirst { it.producto.id == producto.id }
                 val costoAdicional = producto.precio * cantidadNueva
 
                 if (state.bloquearSiExcede && (totalParcial + costoAdicional) > state.presupuestoMaximo) {
@@ -727,6 +727,41 @@ class MercadoViewModel(application: Application) : AndroidViewModel(application)
             state.copy(listaCompra = lista)
         }
         return paquetesAgregados
+    }
+
+    fun importarNutricionPorCodigoBarras(
+        productoId: String,
+        codigoBarras: String,
+        onResultado: (Boolean) -> Unit
+    ) {
+        viewModelScope.launch {
+            val tabla = repo.buscarTablaNutricionalPorCodigoBarrasOFF(codigoBarras)
+            if (tabla.isEmpty()) {
+                onResultado(false)
+                return@launch
+            }
+
+            fun actualizarProd(p: Producto): Producto =
+                if (p.id == productoId) p.copy(infoNutricional = tabla) else p
+
+            actualizarYGuardar { state ->
+                state.copy(
+                    resultadosOriginales = state.resultadosOriginales.map(::actualizarProd),
+                    resultadosBusqueda = state.resultadosBusqueda.map(::actualizarProd),
+                    catalogoDestacados = state.catalogoDestacados.map(::actualizarProd),
+                    favoritos = state.favoritos.map(::actualizarProd),
+                    listaCompra = state.listaCompra.map { it.copy(producto = actualizarProd(it.producto)) },
+                    recetas = state.recetas.map { rec ->
+                        rec.copy(
+                            ingredientes = rec.ingredientes.map { ing ->
+                                ing.copy(producto = actualizarProd(ing.producto))
+                            }
+                        )
+                    }
+                )
+            }
+            onResultado(true)
+        }
     }
 
     fun toggleFavorito(producto: Producto): Boolean {

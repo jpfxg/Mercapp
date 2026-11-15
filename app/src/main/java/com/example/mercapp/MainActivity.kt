@@ -731,6 +731,16 @@ fun MercadoExpressiveApp(vm: MercadoViewModel = viewModel()) {
                 productoAEditarNutricion = null
                 Toast.makeText(context, "Nutrición manual eliminada", Toast.LENGTH_SHORT).show()
             },
+            onImportarCodigoBarras = { codigo, onResultado ->
+                vm.importarNutricionPorCodigoBarras(prod.id, codigo) { exito ->
+                    onResultado(exito)
+                    Toast.makeText(
+                        context,
+                        if (exito) "Tabla importada desde Open Food Facts" else "No se encontró ese código en OFF",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            },
             onGuardar = { nut ->
                 vm.guardarNutricionManual(prod.id, nut)
                 productoAEditarNutricion = null
@@ -872,6 +882,7 @@ fun DialogoEditarNutricionProducto(
     nutricionActual: NutricionManual?,
     onDismiss: () -> Unit,
     onEliminarManual: () -> Unit,
+    onImportarCodigoBarras: (String, (Boolean) -> Unit) -> Unit,
     onGuardar: (NutricionManual) -> Unit
 ) {
     var porUnidad by remember {
@@ -892,6 +903,8 @@ fun DialogoEditarNutricionProducto(
     var grasTexto by remember {
         mutableStateOf(nutricionActual?.grasasG?.let { formatearCantidadSimple(it) } ?: "")
     }
+    var codigoBarrasOff by remember { mutableStateOf("") }
+    var importandoOff by remember { mutableStateOf(false) }
 
     val presetsPeso = remember {
         listOf(
@@ -959,6 +972,36 @@ fun DialogoEditarNutricionProducto(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = codigoBarrasOff,
+                        onValueChange = { codigoBarrasOff = it.filter { c -> c.isDigit() } },
+                        label = { Text("Código barras OFF") },
+                        placeholder = { Text("Ej: 7702004001234") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(16.dp),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilledTonalButton(
+                        onClick = {
+                            importandoOff = true
+                            onImportarCodigoBarras(codigoBarrasOff) { exito ->
+                                importandoOff = false
+                                if (exito) onDismiss()
+                            }
+                        },
+                        enabled = codigoBarrasOff.length >= 8 && !importandoOff,
+                        shape = RoundedCornerShape(16.dp)
+                    ) {
+                        Text(if (importandoOff) "..." else "Importar", fontWeight = FontWeight.ExtraBold)
+                    }
+                }
 
                 SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                     SegmentedButton(
