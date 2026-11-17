@@ -506,6 +506,7 @@ class MercadoViewModel(application: Application) : AndroidViewModel(application)
                             }
                         }
 
+
                         if (adicionales.isNotEmpty()) {
                             resultados = (resultados + adicionales).distinctBy { it.id }
                         }
