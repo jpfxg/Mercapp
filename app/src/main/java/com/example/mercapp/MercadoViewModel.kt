@@ -1,6 +1,8 @@
 package com.example.mercapp
 
 import android.app.Application
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -18,6 +20,7 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import kotlin.time.Duration.Companion.milliseconds
 
 class MercadoViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -28,8 +31,11 @@ class MercadoViewModel(application: Application) : AndroidViewModel(application)
     val uiState: StateFlow<UiState> = _uiState.asStateFlow()
 
     private var paginaCatalogoActual = 0
+    private var busquedaJob: Job? = null
+    private var persistenciaJob: Job? = null
 
     init {
+        NetworkClient.init(application)
         programarRevisionPeriodicaPrecios()
         cargarCatalogoInicial()
     }
@@ -282,6 +288,7 @@ class MercadoViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun limpiarBusqueda() {
+        busquedaJob?.cancel()
         _uiState.update {
             it.copy(
                 consultaBusqueda = "",
@@ -408,7 +415,9 @@ class MercadoViewModel(application: Application) : AndroidViewModel(application)
             nuevo
         }
         estadoParaPersistir?.let { nuevoEstado ->
-            viewModelScope.launch {
+            persistenciaJob?.cancel()
+            persistenciaJob = viewModelScope.launch {
+                delay(350L.milliseconds)
                 storage.guardarTodoAsync(nuevoEstado)
             }
         }
@@ -465,7 +474,8 @@ class MercadoViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
-        viewModelScope.launch {
+        busquedaJob?.cancel()
+        busquedaJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     modoBusquedaActivo = true,
@@ -497,11 +507,14 @@ class MercadoViewModel(application: Application) : AndroidViewModel(application)
                                 val nombreNorm = repo.normalizarParaBusqueda(prod.nombre)
                                 palabras.all { p -> nombreNorm.contains(p) }
                             }
-                            if (exactos.isNotEmpty()) {
-                                exactos
-                            } else {
+                            exactos.ifEmpty {
                                 deEsaTienda
-                                    .sortedByDescending { repo.calcularPuntajeRelevancia(it.nombre, query) }
+                                    .sortedByDescending {
+                                        repo.calcularPuntajeRelevancia(
+                                            it.nombre,
+                                            query
+                                        )
+                                    }
                                     .take(6)
                             }
                         }

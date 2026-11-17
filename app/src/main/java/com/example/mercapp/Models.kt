@@ -1,7 +1,11 @@
 package com.example.mercapp
 
+import androidx.compose.runtime.Immutable
 import java.util.Locale
 import java.util.UUID
+
+private val REGEX_PREFIJO_UNIDAD_MODEL = Regex("""^\d+(?:[.,]\d+)?\s*""")
+private val REGEX_VALOR_NUTRI_MODEL = Regex("""(\d+(?:[.,]\d+)?)""")
 
 enum class Tienda(val nombre: String, val colorHex: Long) {
     D1("D1", 0xFFEB0029),
@@ -28,11 +32,13 @@ enum class UnidadMedida(val codigo: String, val etiqueta: String) {
     }
 }
 
+@Immutable
 data class CorreccionMedida(
     val cantidadTotal: Double,
     val unidad: String
 )
 
+@Immutable
 data class NutricionManual(
     val caloriasKcal: Double,
     val proteinasG: Double,
@@ -68,6 +74,7 @@ fun formatearCantidadSimple(valor: Double): String {
     }
 }
 
+@Immutable
 data class Producto(
     val id: String,
     val nombre: String,
@@ -82,7 +89,7 @@ data class Producto(
     val unidadBaseDetectada: String?
         get() = precioPorUnidadTexto
             ?.substringAfter("/", "")
-            ?.replace(Regex("""^\d+(?:[.,]\d+)?\s*"""), "")
+            ?.replace(REGEX_PREFIJO_UNIDAD_MODEL, "")
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
 
@@ -97,6 +104,7 @@ data class Producto(
     }
 }
 
+@Immutable
 data class ItemCompra(
     val producto: Producto,
     val cantidad: Int = 1,
@@ -105,6 +113,7 @@ data class ItemCompra(
     val subtotal: Double get() = producto.precio * cantidad
 }
 
+@Immutable
 data class ResumenNutricional(
     val caloriasKcal: Double = 0.0,
     val proteinasG: Double = 0.0,
@@ -145,10 +154,11 @@ private fun extraerValorNutricionalPor100(info: Map<String, String>, vararg pala
         palabrasClave.any { kw -> c.contains(kw) }
     } ?: return null
 
-    val match = Regex("""(\d+(?:[.,]\d+)?)""").find(entrada.value) ?: return null
+    val match = REGEX_VALOR_NUTRI_MODEL.find(entrada.value) ?: return null
     return match.groupValues[1].replace(",", ".").toDoubleOrNull()
 }
 
+@Immutable
 data class IngredienteReceta(
     val producto: Producto,
     val cantidadUsada: Double,
@@ -220,6 +230,7 @@ data class IngredienteReceta(
         }
 }
 
+@Immutable
 data class Receta(
     val id: String = UUID.randomUUID().toString(),
     val nombre: String,
@@ -303,6 +314,7 @@ data class Receta(
         }
 }
 
+@Immutable
 data class ComidaPlaneada(
     val id: String = UUID.randomUUID().toString(),
     val fechaIso: String,
@@ -310,6 +322,7 @@ data class ComidaPlaneada(
     val multiplicadorPorciones: Int = 1
 )
 
+@Immutable
 data class RequerimientoMercado(
     val producto: Producto,
     val cantidadTotalNecesaria: Double,
@@ -322,6 +335,7 @@ data class RequerimientoMercado(
         get() = contenidoPorEmpaque?.let { (it * empaquesAComprar - cantidadTotalNecesaria).coerceAtLeast(0.0) }
 }
 
+@Immutable
 data class UiState(
     val presupuestoMaximo: Double = 150000.0,
     val consultaBusqueda: String = "",
