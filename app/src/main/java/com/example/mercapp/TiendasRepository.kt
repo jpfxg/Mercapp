@@ -1,5 +1,6 @@
 package com.example.mercapp
 
+import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -8,6 +9,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.text.Normalizer
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
@@ -18,7 +20,23 @@ class TiendasRepository {
         .readTimeout(12, TimeUnit.SECONDS)
         .build()
 
-    private val d1SegmentCookie = "vtex_segment=eyJjYW1wYWlnbnMiOm51bGwsImNoYW5uZWwiOiIxIiwicHJpY2VUYWJsZXMiOm51bGwsInJlZ2lvbklkIjoiVTFjalpERmliMjR4TVRnd09HTmpPMlF4Ym1GamFXOXVZV3c9IiwidXRtX2NhbXBhaWduIjpudWxsLCJ1dG1fc291cmNlIjpudWxsLCJ1dG1pX2NhbXBhaWduIjpudWxsLCJjdXJyZW5jeUNvZGUiOiJDT1AiLCJjdXJyZW5jeVN5bWJvbCI6IiQiLCJjb3VudHJ5Q29kZSI6IkNPTCIsImN1bHR1cmVJbmZvIjoiZXMtQ08iLCJhZG1pbl9jdWx0dXJlSW5mbyI6ImVzLUNPIiwiY2hhbm5lbFByaXZhY3kiOiJwdWJsaWMifQ=="
+    // Regiones principales de D1 (VTEX) para cubrir inventario nacional sin depender de una sola tienda física
+    private val d1RegionIds = listOf(
+        null,               // Catálogo nacional general
+        "U1cjZDFlY29t",     // Bogotá / Centro
+        "U1cjZDFlY29tMg==", // Antioquia / Medellín
+        "U1cjZDFlY29tMw==", // Valle / Cali
+        "U1cjZDFlY29tNA=="  // Costa / Barranquilla
+    )
+
+    // Canales/regiones principales de Carulla para ampliar cobertura nacional
+    private val carullaRegionIds = listOf(
+        null,                    // Catálogo nacional general
+        "U1cjY2FydWxsYTU2Mw==",  // Canal principal 563
+        "U1cjY2FydWxsYTU2MQ==",  // Canal 561
+        "U1cjY2FydWxsYTU2Mg==",  // Canal 562
+        "U1cjY2FydWxsYTU2NA=="   // Canal 564
+    )
 
     private val poolCategorias = listOf(
         "arroz", "leche", "aceite", "cafe", "huevos",
@@ -45,23 +63,39 @@ class TiendasRepository {
                 productos
                     .groupBy { it.tienda }
                     .values
-                    .mapNotNull { listaTienda -> listaTienda.randomOrNull() }
+                    .mapNotNull { listaTienda -> listaTienda.take(6).randomOrNull() }
             }
         }.awaitAll()
 
-        lotes.flatten().shuffled()
+        lotes.flatten().distinctBy { it.id }.shuffled()
     }
 
     suspend fun buscarEnTodas(termino: String): Pair<List<Producto>, List<String>> = withContext(Dispatchers.IO) {
-        val q = termino.trim()
+        val q = normalizarEspaciosFinos(termino)
         if (q.isEmpty()) return@withContext Pair(emptyList(), emptyList())
 
         val errores = mutableListOf<String>()
-        val d1Job = async { runCatching { buscarD1(q) }.onFailure { errores.add("D1: ${it.message}") }.getOrDefault(emptyList()) }
-        val carullaJob = async { runCatching { buscarCarulla(q) }.onFailure { errores.add("Carulla: ${it.message}") }.getOrDefault(emptyList()) }
-        val oxxoJob = async { runCatching { buscarOxxo(q) }.onFailure { errores.add("Oxxo: ${it.message}") }.getOrDefault(emptyList()) }
+        val d1Job = async {
+            runCatching { buscarD1MultiRegion(q) }
+                .onFailure { errores.add("D1: ${it.message}") }
+                .getOrDefault(emptyList())
+        }
+        val carullaJob = async {
+            runCatching { buscarCarullaMultiRegion(q) }
+                .onFailure { errores.add("Carulla: ${it.message}") }
+                .getOrDefault(emptyList())
+        }
+        val oxxoJob = async {
+            runCatching { buscarOxxoNacional(q) }
+                .onFailure { errores.add("Oxxo: ${it.message}") }
+                .getOrDefault(emptyList())
+        }
 
-        val listas = listOf(d1Job.await(), carullaJob.await(), oxxoJob.await())
+        val d1Ordenados = filtrarYOrdenarPorRelevancia(d1Job.await(), q)
+        val carullaOrdenados = filtrarYOrdenarPorRelevancia(carullaJob.await(), q)
+        val oxxoOrdenados = filtrarYOrdenarPorRelevancia(oxxoJob.await(), q)
+
+        val listas = listOf(d1Ordenados, carullaOrdenados, oxxoOrdenados)
         val intercalados = mutableListOf<Producto>()
         val maxLen = listas.maxOfOrNull { it.size } ?: 0
 
@@ -71,8 +105,93 @@ class TiendasRepository {
             }
         }
 
-        Pair(intercalados, errores)
+        Pair(intercalados.distinctBy { it.id }, errores)
     }
+
+    // --- MOTOR DE RELEVANCIA Y NORMALIZACIÓN ---
+
+    fun normalizarParaBusqueda(texto: String): String {
+        val sinTildes = Normalizer.normalize(texto, Normalizer.Form.NFD)
+            .replace(Regex("""\p{InCombiningDiacriticalMarks}+"""), "")
+        return sinTildes
+            .lowercase(Locale.getDefault())
+            .replace(Regex("""[^\p{L}\p{N}\s]"""), " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+    }
+
+    fun calcularPuntajeRelevancia(nombreProducto: String, consulta: String): Int {
+        val normNombre = normalizarParaBusqueda(nombreProducto)
+        val normConsulta = normalizarParaBusqueda(consulta)
+        if (normConsulta.isEmpty()) return 0
+
+        val stopWords = setOf("de", "del", "la", "el", "los", "las", "con", "sin", "para", "por", "en", "y", "a")
+        val tokensConsulta = normConsulta.split(" ").filter { it.isNotBlank() && it !in stopWords }
+            .ifEmpty { normConsulta.split(" ").filter { it.isNotBlank() } }
+        val tokensNombre = normNombre.split(" ").filter { it.isNotBlank() }
+
+        var score = 0
+
+        // 1. Coincidencia exacta de la frase completa
+        if (normNombre == normConsulta) score += 130
+        if (normNombre.startsWith("$normConsulta ") || normNombre == normConsulta) score += 75
+        if (normNombre.contains(normConsulta)) score += 50
+
+        // 2. Coincidencia palabra por palabra (sin tildes)
+        var coincidenciasExactas = 0
+        var coincidenciasPrefijo = 0
+
+        for ((idxConsulta, token) in tokensConsulta.withIndex()) {
+            when {
+                tokensNombre.contains(token) -> {
+                    coincidenciasExactas++
+                    score += 30
+                    if (idxConsulta == 0 && tokensNombre.firstOrNull() == token) {
+                        score += 35
+                    }
+                }
+                tokensNombre.any { it.startsWith(token) || (token.length >= 4 && it.contains(token)) } -> {
+                    coincidenciasPrefijo++
+                    score += 18
+                }
+            }
+        }
+
+        // 3. Bonus fuerte si contiene TODAS las palabras clave buscadas
+        if (tokensConsulta.isNotEmpty() && coincidenciasExactas == tokensConsulta.size) {
+            score += 60
+        } else if (tokensConsulta.isNotEmpty() && (coincidenciasExactas + coincidenciasPrefijo) == tokensConsulta.size) {
+            score += 30
+        }
+
+        // 4. Penalización suave a nombres muy largos cuando no hay coincidencia exacta
+        if (tokensConsulta.size == 1 && tokensNombre.size > 7 && coincidenciasExactas == 0) {
+            score -= 10
+        }
+
+        return score
+    }
+
+    private fun filtrarYOrdenarPorRelevancia(productos: List<Producto>, consulta: String): List<Producto> {
+        if (productos.isEmpty()) return emptyList()
+
+        val evaluados = productos.mapIndexed { index, prod ->
+            Triple(prod, calcularPuntajeRelevancia(prod.nombre, consulta), index)
+        }
+
+        // Si la tienda devolvió coincidencias reales (score > 0), descartamos relleno patrocinado irrelevante
+        val relevantes = evaluados.filter { it.second > 0 }
+        val base = relevantes.ifEmpty { evaluados }
+
+        return base
+            .sortedWith(
+                compareByDescending<Triple<Producto, Int, Int>> { it.second }
+                    .thenBy { it.third }
+            )
+            .map { it.first }
+    }
+
+    // --- NORMALIZACIÓN Y CÁLCULO DE PRECIO POR UNIDAD ---
 
     private fun normalizarEspaciosFinos(texto: String): String {
         return texto
@@ -205,161 +324,36 @@ class TiendasRepository {
         return Pair(texto, ppu)
     }
 
-    private fun buscarOxxo(termino: String): List<Producto> {
-        val encoded = URLEncoder.encode(termino, "UTF-8")
-        val url = "https://prodapimobisoft.oxxodomicilios.com/api/v1/products-search/products?userAddressId=&countryId=CO&sortType=asc&sortColumn=&limit=20&offset=0&languageCode=es&search=$encoded"
+    // --- CONSULTAS MULTI-UBICACIÓN A TIENDAS ---
 
-        val request = Request.Builder()
-            .url(url)
-            .header("Accept", "application/json")
-            .header("x-request-origin", "web")
-            .header("Authorization", "01H163YR7N7P5VANYYFXKM89WD")
-            .header("Origin", "https://colombia.oxxodomicilios.com")
-            .header("Referer", "https://colombia.oxxodomicilios.com/")
-            .build()
-
-        client.newCall(request).execute().use { res ->
-            if (!res.isSuccessful) throw Exception("HTTP ${res.code}")
-            val json = JSONObject(res.body.string())
-            val outerRecords = json.optJSONArray("records") ?: return emptyList()
-            if (outerRecords.length() == 0) return emptyList()
-
-            val items = outerRecords.getJSONObject(0).optJSONArray("records") ?: return emptyList()
-            val lista = mutableListOf<Producto>()
-
-            for (i in 0 until items.length()) {
-                val obj = items.getJSONObject(i)
-                val id = obj.optString("productId")
-                val nombre = normalizarEspaciosFinos(obj.optString("name"))
-                val precioDesc = obj.optString("discountedPrice").toDoubleOrNull()
-                val precioAct = obj.optString("actualPrice").toDoubleOrNull()
-                val precio = precioDesc ?: precioAct ?: 0.0
-                val img = obj.optString("imageUrl")
-
-                val ppuApi = obj.optString("pricePerUnit").toDoubleOrNull()
-                val unitApi = obj.optString("unitOfPricePerUnit").trim()
-                val calculadoNombre = calcularPrecioUnidadDesdeNombre(nombre, precio)
-
-                val unidadPair = calculadoNombre
-                    ?: if (ppuApi != null && ppuApi > 0 && unitApi.isNotEmpty() && unitApi != "null") {
-                        val abrev = when (unitApi.lowercase()) {
-                            "gramo", "gramos" -> "g"
-                            "mililitro", "mililitros" -> "ml"
-                            "unidad", "unidades" -> "und"
-                            else -> unitApi.lowercase()
-                        }
-                        formatearResultadoUnidad(ppuApi, abrev)
-                    } else {
-                        null
-                    }
-
-                if (nombre.isNotEmpty() && precio > 0) {
-                    lista.add(
-                        Producto(
-                            id = "oxxo_$id",
-                            nombre = nombre,
-                            precio = precio,
-                            tienda = Tienda.OXXO,
-                            imagenUrl = img,
-                            precioPorUnidadTexto = unidadPair?.first,
-                            precioPorUnidadValor = unidadPair?.second
-                        )
-                    )
-                }
-            }
-            return lista
-        }
+    private fun construirCookieSegmentoD1(regionId: String?): String {
+        val regionJson = if (regionId != null) "\"$regionId\"" else "null"
+        val payload = """{"campaigns":null,"channel":"1","priceTables":null,"regionId":$regionJson,"utm_campaign":null,"utm_source":null,"utmi_campaign":null,"currencyCode":"COP","currencySymbol":"$","countryCode":"COL","cultureInfo":"es-CO","admin_cultureInfo":"es-CO","channelPrivacy":"public"}"""
+        val encodedBase64 = Base64.encodeToString(payload.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        return "vtex_segment=$encodedBase64"
     }
 
-    suspend fun buscarTablaNutricionalPorCodigoBarrasOFF(codigoBarras: String): Map<String, String> =
-        withContext(Dispatchers.IO) {
-            val codigoLimpio = codigoBarras.filter { it.isDigit() }
-            if (codigoLimpio.length < 8) return@withContext emptyMap()
-
-            runCatching {
-                val url = "https://world.openfoodfacts.org/api/v2/product/$codigoLimpio.json?fields=product_name,nutriments,serving_size"
-                val request = Request.Builder()
-                    .url(url)
-                    .header("User-Agent", "MercApp-Android/1.0")
-                    .build()
-
-                client.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) return@runCatching emptyMap()
-                    val body = response.body.string()
-                    val root = JSONObject(body)
-                    if (root.optInt("status", 0) != 1) return@runCatching emptyMap()
-
-                    val productObj = root.optJSONObject("product") ?: return@runCatching emptyMap()
-                    val nutriments = productObj.optJSONObject("nutriments") ?: return@runCatching emptyMap()
-
-                    val mapa = linkedMapOf<String, String>()
-                    val kcal = nutriments.optDouble("energy-kcal_100g", Double.NaN)
-                    val prot = nutriments.optDouble("proteins_100g", Double.NaN)
-                    val carb = nutriments.optDouble("carbohydrates_100g", Double.NaN)
-                    val gras = nutriments.optDouble("fat_100g", Double.NaN)
-                    val azuc = nutriments.optDouble("sugars_100g", Double.NaN)
-                    val sodio = nutriments.optDouble("sodium_100g", Double.NaN)
-
-                    if (!kcal.isNaN()) mapa["Energía (100 g/ml)"] = "${formatearCantidadSimple(kcal)} kcal"
-                    if (!prot.isNaN()) mapa["Proteínas"] = "${formatearCantidadSimple(prot)} g"
-                    if (!carb.isNaN()) mapa["Carbohidratos"] = "${formatearCantidadSimple(carb)} g"
-                    if (!azuc.isNaN()) mapa["Azúcares"] = "${formatearCantidadSimple(azuc)} g"
-                    if (!gras.isNaN()) mapa["Grasas"] = "${formatearCantidadSimple(gras)} g"
-                    if (!sodio.isNaN()) mapa["Sodio"] = "${formatearCantidadSimple(sodio * 1000.0)} mg"
-
-                    mapa
-                }
-            }.getOrDefault(emptyMap())
-        }
-
-    private fun buscarCarulla(termino: String): List<Producto> {
-        val variablesJson = """{"first":16,"after":"0","sort":"score_desc","term":"$termino","selectedFacets":[{"key":"channel","value":"{\"salesChannel\":\"1\",\"regionId\":\"U1cjY2FydWxsYTU2Mw==\"}"},{"key":"locale","value":"es-CO"}]}"""
-        val encodedVars = URLEncoder.encode(variablesJson, "UTF-8")
-        val url = "https://www.carulla.com/api/graphql?operationName=SearchQuery&variables=$encodedVars"
-
-        val request = Request.Builder()
-            .url(url)
-            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
-            .header("Accept", "*/*")
-            .header("Referer", "https://www.carulla.com/")
-            .build()
-
-        client.newCall(request).execute().use { res ->
-            if (!res.isSuccessful) throw Exception("HTTP ${res.code}")
-            val json = JSONObject(res.body.string())
-            val edges = json.optJSONObject("data")
-                ?.optJSONObject("search")
-                ?.optJSONObject("products")
-                ?.optJSONArray("edges") ?: return emptyList()
-
-            val lista = mutableListOf<Producto>()
-            for (i in 0 until edges.length()) {
-                val node = edges.getJSONObject(i).optJSONObject("node") ?: continue
-                val id = node.optString("id")
-                val nombre = normalizarEspaciosFinos(node.optString("name"))
-                val precio = node.optJSONObject("offers")?.optDouble("lowPrice", 0.0) ?: 0.0
-                val img = node.optJSONArray("image")?.optJSONObject(0)?.optString("url")
-                val unidadPair = calcularPrecioUnidadDesdeNombre(nombre, precio)
-
-                if (nombre.isNotEmpty() && precio > 0) {
-                    lista.add(
-                        Producto(
-                            id = "carulla_$id",
-                            nombre = nombre,
-                            precio = precio,
-                            tienda = Tienda.CARULLA,
-                            imagenUrl = img,
-                            precioPorUnidadTexto = unidadPair?.first,
-                            precioPorUnidadValor = unidadPair?.second
-                        )
-                    )
-                }
+    private suspend fun buscarD1MultiRegion(termino: String): List<Producto> = withContext(Dispatchers.IO) {
+        val resultadosPorRegion = d1RegionIds.map { regionId ->
+            async {
+                runCatching { buscarD1PorRegion(termino, regionId) }.getOrDefault(emptyList())
             }
-            return lista
+        }.awaitAll()
+
+        val unicos = linkedMapOf<String, Producto>()
+        for (lista in resultadosPorRegion) {
+            for (prod in lista) {
+                unicos.putIfAbsent(prod.id, prod)
+            }
         }
+
+        if (unicos.isEmpty()) {
+            return@withContext buscarD1PorRegion(termino, null)
+        }
+        unicos.values.toList()
     }
 
-    private fun buscarD1(termino: String): List<Producto> {
+    private fun buscarD1PorRegion(termino: String, regionId: String?): List<Producto> {
         val encoded = URLEncoder.encode(termino, "UTF-8")
         val url = "https://www.d1.com.co/$encoded?_q=$encoded&map=ft&__pickRuntime=queryData"
 
@@ -367,7 +361,7 @@ class TiendasRepository {
             .url(url)
             .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
             .header("Accept", "application/json")
-            .header("Cookie", d1SegmentCookie)
+            .header("Cookie", construirCookieSegmentoD1(regionId))
             .build()
 
         client.newCall(request).execute().use { res ->
@@ -414,10 +408,202 @@ class TiendasRepository {
         }
     }
 
+    private suspend fun buscarCarullaMultiRegion(termino: String): List<Producto> = withContext(Dispatchers.IO) {
+        val resultadosPorRegion = carullaRegionIds.map { regionId ->
+            async {
+                runCatching { buscarCarullaPorRegion(termino, regionId) }.getOrDefault(emptyList())
+            }
+        }.awaitAll()
+
+        val unicos = linkedMapOf<String, Producto>()
+        for (lista in resultadosPorRegion) {
+            for (prod in lista) {
+                unicos.putIfAbsent(prod.id, prod)
+            }
+        }
+
+        if (unicos.isEmpty()) {
+            return@withContext buscarCarullaPorRegion(termino, null)
+        }
+        unicos.values.toList()
+    }
+
+    private fun buscarCarullaPorRegion(termino: String, regionId: String?): List<Producto> {
+        val terminoEscapado = termino.replace("\"", "\\\"")
+        val channelValue = if (regionId != null) {
+            """{\"salesChannel\":\"1\",\"regionId\":\"$regionId\"}"""
+        } else {
+            """{\"salesChannel\":\"1\"}"""
+        }
+
+        val variablesJson = """{"first":30,"after":"0","sort":"score_desc","term":"$terminoEscapado","selectedFacets":[{"key":"channel","value":"$channelValue"},{"key":"locale","value":"es-CO"}]}"""
+        val encodedVars = URLEncoder.encode(variablesJson, "UTF-8")
+        val url = "https://www.carulla.com/api/graphql?operationName=SearchQuery&variables=$encodedVars"
+
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
+            .header("Accept", "*/*")
+            .header("Referer", "https://www.carulla.com/")
+            .build()
+
+        client.newCall(request).execute().use { res ->
+            if (!res.isSuccessful) throw Exception("HTTP ${res.code}")
+            val json = JSONObject(res.body.string())
+            val edges = json.optJSONObject("data")
+                ?.optJSONObject("search")
+                ?.optJSONObject("products")
+                ?.optJSONArray("edges") ?: return emptyList()
+
+            val lista = mutableListOf<Producto>()
+            for (i in 0 until edges.length()) {
+                val node = edges.getJSONObject(i).optJSONObject("node") ?: continue
+                val id = node.optString("id")
+                val nombre = normalizarEspaciosFinos(node.optString("name"))
+                val precio = node.optJSONObject("offers")?.optDouble("lowPrice", 0.0) ?: 0.0
+                val img = node.optJSONArray("image")?.optJSONObject(0)?.optString("url")
+                val unidadPair = calcularPrecioUnidadDesdeNombre(nombre, precio)
+
+                if (nombre.isNotEmpty() && precio > 0) {
+                    lista.add(
+                        Producto(
+                            id = "carulla_$id",
+                            nombre = nombre,
+                            precio = precio,
+                            tienda = Tienda.CARULLA,
+                            imagenUrl = img,
+                            precioPorUnidadTexto = unidadPair?.first,
+                            precioPorUnidadValor = unidadPair?.second
+                        )
+                    )
+                }
+            }
+            return lista
+        }
+    }
+
+    private fun buscarOxxoNacional(termino: String): List<Producto> {
+        val encoded = URLEncoder.encode(termino, "UTF-8")
+        // Sin userAddressId para consultar todo el catálogo nacional y no un único punto cercano
+        val url = "https://prodapimobisoft.oxxodomicilios.com/api/v1/products-search/products?countryId=CO&sortType=asc&sortColumn=&limit=50&offset=0&languageCode=es&search=$encoded"
+
+        val request = Request.Builder()
+            .url(url)
+            .header("Accept", "application/json")
+            .header("x-request-origin", "web")
+            .header("Authorization", "01H163YR7N7P5VANYYFXKM89WD")
+            .header("Origin", "https://colombia.oxxodomicilios.com")
+            .header("Referer", "https://colombia.oxxodomicilios.com/")
+            .build()
+
+        client.newCall(request).execute().use { res ->
+            if (!res.isSuccessful) throw Exception("HTTP ${res.code}")
+            val json = JSONObject(res.body.string())
+            val outerRecords = json.optJSONArray("records") ?: return emptyList()
+            if (outerRecords.length() == 0) return emptyList()
+
+            val unicos = linkedMapOf<String, Producto>()
+
+            for (r in 0 until outerRecords.length()) {
+                val items = outerRecords.optJSONObject(r)?.optJSONArray("records") ?: continue
+
+                for (i in 0 until items.length()) {
+                    val obj = items.getJSONObject(i)
+                    val id = obj.optString("productId")
+                    val nombre = normalizarEspaciosFinos(obj.optString("name"))
+                    val precioDesc = obj.optString("discountedPrice").toDoubleOrNull()
+                    val precioAct = obj.optString("actualPrice").toDoubleOrNull()
+                    val precio = when {
+                        precioDesc != null && precioDesc > 0.0 -> precioDesc
+                        precioAct != null && precioAct > 0.0 -> precioAct
+                        else -> 0.0
+                    }
+                    val img = obj.optString("imageUrl")
+
+                    val ppuApi = obj.optString("pricePerUnit").toDoubleOrNull()
+                    val unitApi = obj.optString("unitOfPricePerUnit").trim()
+                    val calculadoNombre = calcularPrecioUnidadDesdeNombre(nombre, precio)
+
+                    val unidadPair = calculadoNombre
+                        ?: if (ppuApi != null && ppuApi > 0 && unitApi.isNotEmpty() && unitApi != "null") {
+                            val abrev = when (unitApi.lowercase()) {
+                                "gramo", "gramos" -> "g"
+                                "mililitro", "mililitros" -> "ml"
+                                "unidad", "unidades" -> "und"
+                                else -> unitApi.lowercase()
+                            }
+                            formatearResultadoUnidad(ppuApi, abrev)
+                        } else {
+                            null
+                        }
+
+                    if (nombre.isNotEmpty() && precio > 0) {
+                        val prodId = "oxxo_$id"
+                        unicos.putIfAbsent(
+                            prodId,
+                            Producto(
+                                id = prodId,
+                                nombre = nombre,
+                                precio = precio,
+                                tienda = Tienda.OXXO,
+                                imagenUrl = img,
+                                precioPorUnidadTexto = unidadPair?.first,
+                                precioPorUnidadValor = unidadPair?.second
+                            )
+                        )
+                    }
+                }
+            }
+            return unicos.values.toList()
+        }
+    }
+
+    // --- OPEN FOOD FACTS (NUTRICIÓN) ---
+
+    suspend fun buscarTablaNutricionalPorCodigoBarrasOFF(codigoBarras: String): Map<String, String> =
+        withContext(Dispatchers.IO) {
+            val codigoLimpio = codigoBarras.filter { it.isDigit() }
+            if (codigoLimpio.length < 8) return@withContext emptyMap()
+
+            runCatching {
+                val url = "https://world.openfoodfacts.org/api/v2/product/$codigoLimpio.json?fields=product_name,nutriments,serving_size"
+                val request = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "MercApp-Android/1.0")
+                    .build()
+
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@runCatching emptyMap()
+                    val body = response.body.string()
+                    val root = JSONObject(body)
+                    if (root.optInt("status", 0) != 1) return@runCatching emptyMap()
+
+                    val productObj = root.optJSONObject("product") ?: return@runCatching emptyMap()
+                    val nutriments = productObj.optJSONObject("nutriments") ?: return@runCatching emptyMap()
+
+                    val mapa = linkedMapOf<String, String>()
+                    val kcal = nutriments.optDouble("energy-kcal_100g", Double.NaN)
+                    val prot = nutriments.optDouble("proteins_100g", Double.NaN)
+                    val carb = nutriments.optDouble("carbohydrates_100g", Double.NaN)
+                    val gras = nutriments.optDouble("fat_100g", Double.NaN)
+                    val azuc = nutriments.optDouble("sugars_100g", Double.NaN)
+                    val sodio = nutriments.optDouble("sodium_100g", Double.NaN)
+
+                    if (!kcal.isNaN()) mapa["Energía (100 g/ml)"] = "${formatearCantidadSimple(kcal)} kcal"
+                    if (!prot.isNaN()) mapa["Proteínas"] = "${formatearCantidadSimple(prot)} g"
+                    if (!carb.isNaN()) mapa["Carbohidratos"] = "${formatearCantidadSimple(carb)} g"
+                    if (!azuc.isNaN()) mapa["Azúcares"] = "${formatearCantidadSimple(azuc)} g"
+                    if (!gras.isNaN()) mapa["Grasas"] = "${formatearCantidadSimple(gras)} g"
+                    if (!sodio.isNaN()) mapa["Sodio"] = "${formatearCantidadSimple(sodio * 1000.0)} mg"
+
+                    mapa
+                }
+            }.getOrDefault(emptyMap())
+        }
+
     suspend fun buscarTablaNutricionalOpenFoodFacts(nombreProducto: String): Map<String, String> = withContext(Dispatchers.IO) {
         val stopWords = setOf("de", "del", "la", "el", "los", "las", "con", "sin", "para", "por", "en", "y", "a")
 
-        // 1. Extraer cantidad y unidad del producto de la tienda normalizadas a g / ml / und
         fun extraerCantidadNormalizada(texto: String): Pair<Double, String>? {
             val regex = Regex("""(\d+(?:[.,]\d+)?)\s*(kg|kilos?|grs?|gramos?|g|ml|mililitros?|l|lt|lts|litros?|cc|unds?|unidades?|u)\b""", RegexOption.IGNORE_CASE)
             val match = regex.find(normalizarEspaciosFinos(texto).lowercase(Locale.getDefault())) ?: return null
@@ -429,7 +615,6 @@ class TiendasRepository {
 
         val cantidadTienda = extraerCantidadNormalizada(nombreProducto)
 
-        // 2. Limpiar consulta para la API
         val consultaLimpia = nombreProducto
             .replace(Regex("""\b\d+(?:[.,]\d+)?\s*(?:kg|kilos?|grs?|gramos?|g|ml|mililitros?|l|lt|lts|litros?|unds?|unidades?|u|pack)\b""", RegexOption.IGNORE_CASE), "")
             .replace(Regex("""\bx\s*\d+\b""", RegexOption.IGNORE_CASE), "")
@@ -501,7 +686,6 @@ class TiendasRepository {
 
                     if (mapa.size < 2) continue
 
-                    // 3. Calcular puntaje de similitud (nombre + marca + cantidad)
                     val nombreOff = prodObj.optString("product_name", "")
                     val marcaOff = prodObj.optString("brands", "")
                     val cantidadOffRaw = prodObj.optString("quantity", "")
@@ -513,12 +697,9 @@ class TiendasRepository {
                         .toSet()
 
                     var puntaje = 0
-
-                    // Coincidencia de palabras del nombre/marca
                     val coincidencias = palabrasTienda.intersect(palabrasOff).size
                     puntaje += coincidencias * 3
 
-                    // Penalizar si uno tiene variante crítica (ej. deslactosada/light) y el otro no
                     for (variante in variantesCriticas) {
                         val enTienda = variante in palabrasTienda
                         val enOff = variante in palabrasOff
@@ -527,20 +708,18 @@ class TiendasRepository {
                         }
                     }
 
-                    // Comparar cantidad neta normalizada
                     val cantidadOff = extraerCantidadNormalizada(cantidadOffRaw)
                         ?: extraerCantidadNormalizada(nombreOff)
 
                     if (cantidadTienda != null && cantidadOff != null && cantidadTienda.second == cantidadOff.second) {
                         val diffRelativa = kotlin.math.abs(cantidadTienda.first - cantidadOff.first) / cantidadTienda.first
                         puntaje += when {
-                            diffRelativa <= 0.05 -> 5   // Coincidencia exacta (ej. 500 g == 500 g o 1L == 1000 ml)
-                            diffRelativa <= 0.20 -> 2   // Presentación muy cercana
-                            else -> -2                  // Tamaño muy distinto (ej. personal vs. familiar)
+                            diffRelativa <= 0.05 -> 5
+                            diffRelativa <= 0.20 -> 2
+                            else -> -2
                         }
                     }
 
-                    // Bonus leve por tabla más completa y orden de relevancia de OFF
                     puntaje += (mapa.size / 3)
                     puntaje -= i
 

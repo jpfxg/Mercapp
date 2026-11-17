@@ -470,27 +470,38 @@ class MercadoViewModel(application: Application) : AndroidViewModel(application)
 
             var (resultados, errores) = repo.buscarEnTodas(query)
 
-            val palabras = query
-                .lowercase()
-                .split(Regex("\\s+"))
-                .filter { it.length >= 3 }
+            val normQuery = repo.normalizarParaBusqueda(query)
+            val stopWords = setOf("de", "del", "la", "el", "los", "las", "con", "sin", "para", "por", "en", "y", "a")
+            val palabras = normQuery
+                .split(" ")
+                .filter { it.length >= 3 && it !in stopWords }
 
+            // Si la búsqueda compuesta dejó alguna tienda sin resultados, busca por la palabra clave principal sin tildes
             if (palabras.size >= 2) {
                 val tiendasConResultados = resultados.map { it.tienda }.toSet()
                 val tiendasVacias = Tienda.entries.toSet() - tiendasConResultados
 
                 if (tiendasVacias.isNotEmpty()) {
                     val palabraClave = palabras.maxByOrNull { it.length }
-                    if (palabraClave != null && palabraClave != query.lowercase()) {
+                    if (palabraClave != null && palabraClave != normQuery) {
                         val (resultadosRespaldo, _) = repo.buscarEnTodas(palabraClave)
 
                         val adicionales = tiendasVacias.flatMap { tiendaFaltante ->
                             val deEsaTienda = resultadosRespaldo.filter { it.tienda == tiendaFaltante }
                             val exactos = deEsaTienda.filter { prod ->
-                                val nombreNorm = prod.nombre.lowercase()
+                                val nombreNorm = repo.normalizarParaBusqueda(prod.nombre)
                                 palabras.all { p -> nombreNorm.contains(p) }
                             }
-                            exactos.ifEmpty { deEsaTienda }
+                            exactos.ifEmpty {
+                                deEsaTienda
+                                    .sortedByDescending {
+                                        repo.calcularPuntajeRelevancia(
+                                            it.nombre,
+                                            query
+                                        )
+                                    }
+                                    .take(6)
+                            }
                         }
 
                         if (adicionales.isNotEmpty()) {
@@ -709,7 +720,7 @@ class MercadoViewModel(application: Application) : AndroidViewModel(application)
             var totalParcial = lista.sumOf { it.subtotal }
 
             for ((producto, _, _, _, cantidadNueva) in requerimientos) {
-                val  idx = lista.indexOfFirst { it.producto.id == producto.id }
+                val idx = lista.indexOfFirst { it.producto.id == producto.id }
                 val costoAdicional = producto.precio * cantidadNueva
 
                 if (state.bloquearSiExcede && (totalParcial + costoAdicional) > state.presupuestoMaximo) {
