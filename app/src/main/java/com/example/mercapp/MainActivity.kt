@@ -732,30 +732,6 @@ fun DialogoEditarNutricionProducto(
     var codigoBarrasOff by remember { mutableStateOf("") }
     var importandoOff by remember { mutableStateOf(false) }
 
-    val presetsPeso = remember {
-        listOf(
-            "Huevo (100g)" to NutricionManual(143.0, 12.6, 0.7, 9.5, porUnidad = false),
-            "Pechuga pollo" to NutricionManual(165.0, 31.0, 0.0, 3.6, porUnidad = false),
-            "Banano" to NutricionManual(89.0, 1.1, 22.8, 0.3, porUnidad = false),
-            "Aguacate" to NutricionManual(160.0, 2.0, 8.5, 14.7, porUnidad = false),
-            "Arroz blanco" to NutricionManual(130.0, 2.7, 28.2, 0.3, porUnidad = false),
-            "Avena" to NutricionManual(389.0, 16.9, 66.3, 6.9, porUnidad = false)
-        )
-    }
-
-    val presetsUnidad = remember {
-        listOf(
-            "1 Huevo (50g)" to NutricionManual(72.0, 6.3, 0.4, 4.8, porUnidad = true),
-            "1 Banano med." to NutricionManual(105.0, 1.3, 27.0, 0.4, porUnidad = true),
-            "1 Tajada pan" to NutricionManual(75.0, 2.5, 14.0, 1.0, porUnidad = true),
-            "1 Tajada queso" to NutricionManual(70.0, 4.5, 0.5, 5.5, porUnidad = true),
-            "1 Arepa mediana" to NutricionManual(150.0, 3.0, 30.0, 1.5, porUnidad = true),
-            "1 Manzana" to NutricionManual(95.0, 0.5, 25.0, 0.3, porUnidad = true)
-        )
-    }
-
-    val presetsActivos = if (porUnidad) presetsUnidad else presetsPeso
-
     val kcal = kcalTexto.replace(",", ".").toDoubleOrNull() ?: 0.0
     val prot = protTexto.replace(",", ".").toDoubleOrNull() ?: 0.0
     val carb = carbTexto.replace(",", ".").toDoubleOrNull() ?: 0.0
@@ -807,8 +783,22 @@ fun DialogoEditarNutricionProducto(
                     OutlinedTextField(
                         value = codigoBarrasOff,
                         onValueChange = { codigoBarrasOff = it.filter { c -> c.isDigit() } },
-                        label = { Text("Código barras OFF") },
-                        placeholder = { Text("Ej: 7702004001234") },
+                        label = {
+                            Text(
+                                text = "Código OFF",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        placeholder = {
+                            Text(
+                                text = "7702004001234",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
                         singleLine = true,
                         shape = RoundedCornerShape(16.dp),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -825,7 +815,12 @@ fun DialogoEditarNutricionProducto(
                         enabled = codigoBarrasOff.length >= 8 && !importandoOff,
                         shape = RoundedCornerShape(16.dp)
                     ) {
-                        Text(if (importandoOff) "..." else "Importar", fontWeight = FontWeight.ExtraBold)
+                        Text(
+                            text = if (importandoOff) "..." else "Importar",
+                            fontWeight = FontWeight.ExtraBold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
                 }
 
@@ -835,7 +830,13 @@ fun DialogoEditarNutricionProducto(
                         onClick = { porUnidad = false },
                         shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
                         label = {
-                            Text("Por 100 g / ml", fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
+                            Text(
+                                text = "Por 100 g / ml",
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                softWrap = false
+                            )
                         }
                     )
                     SegmentedButton(
@@ -843,54 +844,27 @@ fun DialogoEditarNutricionProducto(
                         onClick = { porUnidad = true },
                         shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
                         label = {
-                            Text("Por 1 unidad", fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
-                        }
-                    )
-                }
-
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = if (porUnidad) {
-                            "Aproximaciones rápidas (por 1 unidad):"
-                        } else {
-                            "Aproximaciones rápidas (por 100 g/ml):"
-                        },
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        presetsActivos.forEach { (nombrePreset, valores) ->
-                            FilterChip(
-                                selected = false,
-                                onClick = {
-                                    kcalTexto = formatearCantidadSimple(valores.caloriasKcal)
-                                    protTexto = formatearCantidadSimple(valores.proteinasG)
-                                    carbTexto = formatearCantidadSimple(valores.carbohidratosG)
-                                    grasTexto = formatearCantidadSimple(valores.grasasG)
-                                    porUnidad = valores.porUnidad
-                                },
-                                shape = RoundedCornerShape(12.dp),
-                                label = {
-                                    Text(
-                                        text = nombrePreset,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
+                            Text(
+                                text = "Por 1 unidad",
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
-                    }
+                    )
                 }
 
                 OutlinedTextField(
                     value = kcalTexto,
                     onValueChange = { kcalTexto = it.filter { c -> c.isDigit() || c == '.' || c == ',' } },
                     label = {
-                        Text(if (porUnidad) "Calorías por unidad (kcal)" else "Calorías por 100g/ml (kcal)")
+                        Text(
+                            text = if (porUnidad) "Calorías por unidad (kcal)" else "Calorías por 100g/ml (kcal)",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     },
                     placeholder = { Text(if (porUnidad) "Ej: 72" else "Ej: 143") },
                     singleLine = true,
@@ -906,7 +880,15 @@ fun DialogoEditarNutricionProducto(
                     OutlinedTextField(
                         value = protTexto,
                         onValueChange = { protTexto = it.filter { c -> c.isDigit() || c == '.' || c == ',' } },
-                        label = { Text("Prot (g)") },
+                        label = {
+                            Text(
+                                text = "Prot (g)",
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
                         singleLine = true,
                         shape = RoundedCornerShape(16.dp),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
@@ -915,7 +897,15 @@ fun DialogoEditarNutricionProducto(
                     OutlinedTextField(
                         value = carbTexto,
                         onValueChange = { carbTexto = it.filter { c -> c.isDigit() || c == '.' || c == ',' } },
-                        label = { Text("Carb (g)") },
+                        label = {
+                            Text(
+                                text = "Carb (g)",
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
                         singleLine = true,
                         shape = RoundedCornerShape(16.dp),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
@@ -924,7 +914,15 @@ fun DialogoEditarNutricionProducto(
                     OutlinedTextField(
                         value = grasTexto,
                         onValueChange = { grasTexto = it.filter { c -> c.isDigit() || c == '.' || c == ',' } },
-                        label = { Text("Grasa (g)") },
+                        label = {
+                            Text(
+                                text = "Grasa (g)",
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
                         singleLine = true,
                         shape = RoundedCornerShape(16.dp),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
