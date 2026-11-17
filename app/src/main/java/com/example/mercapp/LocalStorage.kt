@@ -3,6 +3,10 @@ package com.example.mercapp
 import android.content.Context
 import android.net.Uri
 import androidx.core.content.edit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -11,6 +15,7 @@ import java.util.UUID
 class LocalStorage(private val context: Context) {
 
     private val prefs = context.getSharedPreferences("mercapp_storage", Context.MODE_PRIVATE)
+    private val writeMutex = Mutex()
 
     fun guardarFotoRecetaInterna(uri: Uri): String? {
         return runCatching {
@@ -39,6 +44,12 @@ class LocalStorage(private val context: Context) {
         }
     }
 
+    suspend fun guardarTodoAsync(state: UiState) = withContext(Dispatchers.IO) {
+        writeMutex.withLock {
+            guardarTodo(state)
+        }
+    }
+
     fun cargarEstadoGuardado(): DatosGuardados {
         val presupuesto = prefs.getFloat("presupuesto_maximo", 150000f).toDouble()
         val bloquear = prefs.getBoolean("bloquear_exceso", false)
@@ -51,11 +62,9 @@ class LocalStorage(private val context: Context) {
         }
 
         val favoritos = deserializarProductos(prefs.getString("favoritos_json", null)).map(::aplicarAjustesGuardados)
-
         val listaCompra = deserializarItemsCompra(prefs.getString("lista_compra_json", null)).map { item ->
             item.copy(producto = aplicarAjustesGuardados(item.producto))
         }
-
         val recetas = deserializarRecetas(prefs.getString("recetas_json", null)).map { receta ->
             receta.copy(
                 ingredientes = receta.ingredientes.map { ing ->
@@ -63,7 +72,6 @@ class LocalStorage(private val context: Context) {
                 }
             )
         }
-
         val planComidas = deserializarPlanComidas(prefs.getString("plan_comidas_json", null))
 
         return DatosGuardados(
@@ -213,11 +221,13 @@ class LocalStorage(private val context: Context) {
     private fun serializarCorrecciones(mapa: Map<String, CorreccionMedida>): String {
         val root = JSONObject()
         for ((id, corr) in mapa) {
-            val itemObj = JSONObject().apply {
-                put("cantidadTotal", corr.cantidadTotal)
-                put("unidad", corr.unidad)
-            }
-            root.put(id, itemObj)
+            root.put(
+                id,
+                JSONObject().apply {
+                    put("cantidadTotal", corr.cantidadTotal)
+                    put("unidad", corr.unidad)
+                }
+            )
         }
         return root.toString()
     }
@@ -243,9 +253,7 @@ class LocalStorage(private val context: Context) {
 
     private fun serializarProductos(lista: List<Producto>): String {
         val arr = JSONArray()
-        for (p in lista) {
-            arr.put(productoAJson(p))
-        }
+        for (p in lista) arr.put(productoAJson(p))
         return arr.toString()
     }
 
@@ -264,12 +272,13 @@ class LocalStorage(private val context: Context) {
     private fun serializarItemsCompra(lista: List<ItemCompra>): String {
         val arr = JSONArray()
         for ((producto, cantidad, comprado) in lista) {
-            val obj = JSONObject().apply {
-                put("producto", productoAJson(producto))
-                put("cantidad", cantidad)
-                put("comprado", comprado)
-            }
-            arr.put(obj)
+            arr.put(
+                JSONObject().apply {
+                    put("producto", productoAJson(producto))
+                    put("cantidad", cantidad)
+                    put("comprado", comprado)
+                }
+            )
         }
         return arr.toString()
     }
@@ -295,9 +304,7 @@ class LocalStorage(private val context: Context) {
 
     private fun productoAJson(p: Producto): JSONObject {
         val nutriObj = JSONObject()
-        for ((k, v) in p.infoNutricional) {
-            nutriObj.put(k, v)
-        }
+        for ((k, v) in p.infoNutricional) nutriObj.put(k, v)
 
         return JSONObject().apply {
             put("id", p.id)

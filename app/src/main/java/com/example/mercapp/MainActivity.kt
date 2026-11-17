@@ -2,7 +2,6 @@ package com.example.mercapp
 
 import android.Manifest
 import android.content.Context
-import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Network
@@ -152,13 +151,11 @@ import com.example.mercapp.ui.theme.MercappTheme
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import java.io.File
-import java.text.NumberFormat
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
 import java.util.Locale
-import kotlin.math.ceil
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -172,143 +169,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-fun formatoPesos(valor: Double): String {
-    val format = NumberFormat.getCurrencyInstance(Locale.forLanguageTag("es-CO"))
-    format.maximumFractionDigits = 0
-    return format.format(valor)
-}
 
-fun evaluarExpresionCantidad(texto: String): Double? {
-    val limpio = texto.replace(",", ".").replace("\\s+".toRegex(), "")
-    if (limpio.isEmpty()) return null
-
-    limpio.toDoubleOrNull()?.let { return if (it > 0.0) it else null }
-
-    return runCatching {
-        val tokens = mutableListOf<String>()
-        var numeroActual = StringBuilder()
-
-        for (i in limpio.indices) {
-            val c = limpio[i]
-            if (c.isDigit() || c == '.') {
-                numeroActual.append(c)
-            } else if (c in listOf('+', '-', '*', '/')) {
-                if (numeroActual.isEmpty()) return null
-                tokens.add(numeroActual.toString())
-                tokens.add(c.toString())
-                numeroActual = StringBuilder()
-            } else {
-                return null
-            }
-        }
-        if (numeroActual.isEmpty()) return null
-        tokens.add(numeroActual.toString())
-
-        val paso1 = mutableListOf<String>()
-        var idx = 0
-        while (idx < tokens.size) {
-            val token = tokens[idx]
-            if (token == "*" || token == "/") {
-                val izq = paso1.last().toDouble()
-                paso1.removeAt(paso1.size - 1)
-                val der = tokens[idx + 1].toDouble()
-                if (token == "/" && der == 0.0) return null
-                val res = if (token == "*") izq * der else izq / der
-                paso1.add(res.toString())
-                idx += 2
-            } else {
-                paso1.add(token)
-                idx++
-            }
-        }
-
-        var total = paso1[0].toDouble()
-        idx = 1
-        while (idx < paso1.size) {
-            val op = paso1[idx]
-            val der = paso1[idx + 1].toDouble()
-            total = if (op == "+") total + der else total - der
-            idx += 2
-        }
-
-        if (total.isFinite() && total > 0.0) total else null
-    }.getOrNull()
-}
-
-fun obtenerMedidaDetectadaTexto(producto: Producto): String? {
-    val precioUnidad = producto.precioPorUnidadValor ?: return null
-    val textoUnidad = producto.precioPorUnidadTexto ?: return null
-    if (precioUnidad <= 0.0 || producto.precio <= 0.0) return null
-
-    val parteUnidad = textoUnidad.substringAfter("/", "").trim()
-    val multiplicador = Regex("""^(\d+(?:[.,]\d+)?)""").find(parteUnidad)
-        ?.groupValues?.get(1)?.replace(",", ".")?.toDoubleOrNull() ?: 1.0
-    val codigoUnidad = parteUnidad.replace(Regex("""^\d+(?:[.,]\d+)?\s*"""), "").trim()
-
-    val cantidadTotal = (producto.precio / precioUnidad) * multiplicador
-    val cantidadFormateada = if (kotlin.math.abs(cantidadTotal - kotlin.math.round(cantidadTotal)) < 0.05) {
-        kotlin.math.round(cantidadTotal).toLong().toString()
-    } else {
-        String.format(Locale.US, "%.1f", cantidadTotal).removeSuffix(".0")
-    }
-
-    return if (codigoUnidad.isNotEmpty()) "$cantidadFormateada $codigoUnidad" else cantidadFormateada
-}
-
-fun consolidarRequerimientosMercado(
-    state: UiState,
-    fechaInicioIso: String,
-    fechaFinIso: String
-): List<RequerimientoMercado> {
-    val recetasPorId = state.recetas.associateBy { it.id }
-    val comidasEnRango = state.planComidas.filter { it.fechaIso in fechaInicioIso..fechaFinIso }
-
-    data class Acumulado(val producto: Producto, var cantidad: Double, val unidad: String)
-    val mapaAcumulado = linkedMapOf<String, Acumulado>()
-
-    for ((_, _, recetaId, multiplicadorPorciones) in comidasEnRango) {
-        val receta = recetasPorId[recetaId] ?: continue
-        for ((producto, cantidadUsada, unidad) in receta.ingredientes) {
-            val cantidadReal = cantidadUsada * multiplicadorPorciones
-            val actual = mapaAcumulado[producto.id]
-            if (actual == null) {
-                mapaAcumulado[producto.id] = Acumulado(producto, cantidadReal, unidad)
-            } else {
-                actual.cantidad += cantidadReal
-            }
-        }
-    }
-
-    return mapaAcumulado.values.map { acum ->
-        val prod = acum.producto
-        val correccion = state.correccionesManuales[prod.id]
-
-        val contenidoEmpaque: Double? = when {
-            correccion != null && correccion.unidad.equals(acum.unidad, ignoreCase = true) -> {
-                correccion.cantidadTotal
-            }
-            prod.precioPorUnidadValor != null && prod.precioPorUnidadValor > 0.0 -> {
-                prod.precio / prod.precioPorUnidadValor
-            }
-            acum.unidad.equals("und", ignoreCase = true) -> 1.0
-            else -> null
-        }
-
-        val empaques = if (contenidoEmpaque != null && contenidoEmpaque > 0.0) {
-            ceil(acum.cantidad / contenidoEmpaque).toInt().coerceAtLeast(1)
-        } else {
-            1
-        }
-
-        RequerimientoMercado(
-            producto = prod,
-            cantidadTotalNecesaria = acum.cantidad,
-            unidad = acum.unidad,
-            contenidoPorEmpaque = contenidoEmpaque,
-            empaquesAComprar = empaques
-        )
-    }
-}
 
 @Composable
 fun rememberTieneConexion(): Boolean {
@@ -335,41 +196,6 @@ fun rememberTieneConexion(): Boolean {
     }
 
     return conectado
-}
-
-fun compartirListaComoTexto(context: Context, state: UiState) {
-    if (state.listaCompra.isEmpty()) return
-
-    val grupos = Tienda.entries.mapNotNull { tienda ->
-        val items = state.listaCompra.filter { it.producto.tienda == tienda }
-        if (items.isEmpty()) null else tienda to items
-    }
-
-    val sb = StringBuilder()
-    sb.appendLine("🛒 *Mi lista de MercApp*")
-    sb.appendLine()
-
-    grupos.forEach { (tienda, items) ->
-        val subtotalTienda = items.sumOf { it.subtotal }
-        sb.appendLine("🏪 *${tienda.nombre}* (${formatoPesos(subtotalTienda)})")
-        items.forEach { item ->
-            val check = if (item.comprado) "✅" else "⬜"
-            sb.appendLine("$check ${item.cantidad}x ${item.producto.nombre} — ${formatoPesos(item.subtotal)}")
-        }
-        sb.appendLine()
-    }
-
-    sb.appendLine("💰 *Total carrito:* ${formatoPesos(state.totalActual)}")
-    if (state.presupuestoMaximo > 0) {
-        sb.appendLine("📊 *Presupuesto:* ${formatoPesos(state.presupuestoMaximo)} (Disponible: ${formatoPesos(state.saldoRestante)})")
-    }
-
-    val intent = Intent(Intent.ACTION_SEND).apply {
-        type = "text/plain"
-        putExtra(Intent.EXTRA_SUBJECT, "Lista de compras - MercApp")
-        putExtra(Intent.EXTRA_TEXT, sb.toString().trim())
-    }
-    context.startActivity(Intent.createChooser(intent, "Compartir lista de mercado"))
 }
 
 @Composable

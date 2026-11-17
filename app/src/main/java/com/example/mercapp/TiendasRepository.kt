@@ -1,41 +1,76 @@
 package com.example.mercapp
 
 import android.util.Base64
+import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
-import okhttp3.Request
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.text.Normalizer
 import java.util.Locale
-import java.util.concurrent.TimeUnit
 
 class TiendasRepository {
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(12, TimeUnit.SECONDS)
-        .build()
+    private val client = NetworkClient.instance
 
-    // Regiones principales de D1 (VTEX) para cubrir inventario nacional sin depender de una sola tienda física
-    private val d1RegionIds = listOf(
-        null,               // Catálogo nacional general
-        "U1cjZDFlY29t",     // Bogotá / Centro
-        "U1cjZDFlY29tMg==", // Antioquia / Medellín
-        "U1cjZDFlY29tMw==", // Valle / Cali
-        "U1cjZDFlY29tNA=="  // Costa / Barranquilla
+    private data class CacheEntry(
+        val timestampMs: Long,
+        val resultado: Pair<List<Producto>, List<String>>
     )
 
-    // Canales/regiones principales de Carulla para ampliar cobertura nacional
+    companion object {
+        private const val CACHE_TTL_MS = 5 * 60 * 1000L // 5 minutos
+        private val cacheBusquedas = LruCache<String, CacheEntry>(40)
+
+        private val REGEX_ESPACIOS = Regex("""\s+""")
+        private val REGEX_MILES = Regex("""^\d{1,3}([.,\s]\d{3})+$""")
+        private val REGEX_DIACRITICOS = Regex("""\p{InCombiningDiacriticalMarks}+""")
+        private val REGEX_NO_ALFANUM = Regex("""[^\p{L}\p{N}\s]""")
+
+        // Regex precompilados para cálculo de precio por unidad
+        private val REGEX_VIVE100 = Regex("""\bvive\s*x?\s*100\b""")
+        private val REGEX_EN_PACK = Regex("""\b\d+\s*en\s*\d+\b""")
+        private val REGEX_PORCENTAJE = Regex("""\d+(?:[.,]\d+)?\s*%""")
+        private val REGEX_HORAS = Regex("""\b(?:24|48|72|96)\s*h(?:oras?|rs?)?\b""")
+        private val REGEX_HOJAS_PRE = Regex("""\b[1-4]\s*h(?=\s+\d+\s*(?:uds?|unds?|un|rollos?)\b)""")
+        private val REGEX_PARENTESIS = Regex("""\(\s*(\d+(?:[.,\s]\d+)?)\s*(kg|kilos?|grs?|gramos?|g|ml|mililitros?|l|lt|lts|litros?|mts?|metros?|unds?|unidades?|u|rollos?|hojas?|hjs?)\s*\)""")
+        private val REGEX_MEDIDA = Regex("""(\d+(?:[.,]\d+)?)\s*(kg|kilos?|grs?|gramos?|g|ml|mililitros?|l|lt|lts|litros?|cc|mts?|metros?|m)\b""")
+        private val REGEX_SIX_FOUR = Regex("""\b(six|four|tri)\s*pack\b""")
+        private val REGEX_PACK = Regex(
+            """(?:^|\s|[a-z])x\s*(\d+)(?![.,]?\d|\s*(?:kg|kilos?|grs?|gramos?|g|ml|mililitros?|l|lt|lts|litros?|cc|mts?|metros?|m)\b)|""" +
+                    """\b(\d+)\s*(?:x\b|pack\b)|""" +
+                    """\bpack\s*(?:x\s*)?(\d+)\b|""" +
+                    """(?:^|\b|(?<=[a-z]))(\d+)\s*(?:uds?|unds?|un|unidades?|u|latas?|botellas?|rollos?|r|tajadas?|rebanadas?|paq(?:uetes?)?|hojas?|hjs?)\b"""
+        )
+        private val REGEX_CONTEO_INTERNO = Regex("""(?:uds?|unds?|un|unidades?|u|tajadas?|rebanadas?|hojas?|hjs?)\b""")
+        private val REGEX_HOJAS_SOLA = Regex("""\b(\d+)\s*h\b""")
+
+        // Regex precompilados para Open Food Facts
+        private val REGEX_CANTIDAD_OFF = Regex("""(\d+(?:[.,]\d+)?)\s*(kg|kilos?|grs?|gramos?|g|ml|mililitros?|l|lt|lts|litros?|cc|unds?|unidades?|u)\b""", RegexOption.IGNORE_CASE)
+        private val REGEX_LIMPIAR_MEDIDA_OFF = Regex("""\b\d+(?:[.,]\d+)?\s*(?:kg|kilos?|grs?|gramos?|g|ml|mililitros?|l|lt|lts|litros?|unds?|unidades?|u|pack)\b""", RegexOption.IGNORE_CASE)
+        private val REGEX_LIMPIAR_X_OFF = Regex("""\bx\s*\d+\b""", RegexOption.IGNORE_CASE)
+        private val REGEX_SPLIT_PALABRAS = Regex("""[^\p{L}\p{N}]+""")
+
+        private val STOP_WORDS = setOf("de", "del", "la", "el", "los", "las", "con", "sin", "para", "por", "en", "y", "a")
+        private val VARIANTES_CRITICAS = setOf("deslactosada", "deslactosado", "light", "cero", "zero", "integral", "descremada", "semidescremada")
+    }
+
+    private val d1RegionIds = listOf(
+        null,
+        "U1cjZDFlY29t",
+        "U1cjZDFlY29tMg==",
+        "U1cjZDFlY29tMw==",
+        "U1cjZDFlY29tNA=="
+    )
+
     private val carullaRegionIds = listOf(
-        null,                    // Catálogo nacional general
-        "U1cjY2FydWxsYTU2Mw==",  // Canal principal 563
-        "U1cjY2FydWxsYTU2MQ==",  // Canal 561
-        "U1cjY2FydWxsYTU2Mg==",  // Canal 562
-        "U1cjY2FydWxsYTU2NA=="   // Canal 564
+        null,
+        "U1cjY2FydWxsYTU2Mw==",
+        "U1cjY2FydWxsYTU2MQ==",
+        "U1cjY2FydWxsYTU2Mg==",
+        "U1cjY2FydWxsYTU2NA=="
     )
 
     private val poolCategorias = listOf(
@@ -74,6 +109,13 @@ class TiendasRepository {
         val q = normalizarEspaciosFinos(termino)
         if (q.isEmpty()) return@withContext Pair(emptyList(), emptyList())
 
+        val claveCache = normalizarParaBusqueda(q)
+        cacheBusquedas.get(claveCache)?.let { entrada ->
+            if (System.currentTimeMillis() - entrada.timestampMs < CACHE_TTL_MS && entrada.resultado.second.isEmpty()) {
+                return@withContext entrada.resultado
+            }
+        }
+
         val errores = mutableListOf<String>()
         val d1Job = async {
             runCatching { buscarD1MultiRegion(q) }
@@ -105,18 +147,20 @@ class TiendasRepository {
             }
         }
 
-        Pair(intercalados.distinctBy { it.id }, errores)
+        val resultadoFinal = Pair(intercalados.distinctBy { it.id }, errores)
+        if (resultadoFinal.first.isNotEmpty() && errores.isEmpty()) {
+            cacheBusquedas.put(claveCache, CacheEntry(System.currentTimeMillis(), resultadoFinal))
+        }
+        resultadoFinal
     }
-
-    // --- MOTOR DE RELEVANCIA Y NORMALIZACIÓN ---
 
     fun normalizarParaBusqueda(texto: String): String {
         val sinTildes = Normalizer.normalize(texto, Normalizer.Form.NFD)
-            .replace(Regex("""\p{InCombiningDiacriticalMarks}+"""), "")
+            .replace(REGEX_DIACRITICOS, "")
         return sinTildes
             .lowercase(Locale.getDefault())
-            .replace(Regex("""[^\p{L}\p{N}\s]"""), " ")
-            .replace(Regex("""\s+"""), " ")
+            .replace(REGEX_NO_ALFANUM, " ")
+            .replace(REGEX_ESPACIOS, " ")
             .trim()
     }
 
@@ -125,19 +169,16 @@ class TiendasRepository {
         val normConsulta = normalizarParaBusqueda(consulta)
         if (normConsulta.isEmpty()) return 0
 
-        val stopWords = setOf("de", "del", "la", "el", "los", "las", "con", "sin", "para", "por", "en", "y", "a")
-        val tokensConsulta = normConsulta.split(" ").filter { it.isNotBlank() && it !in stopWords }
-            .ifEmpty { normConsulta.split(" ").filter { it.isNotBlank() } }
+        val todosTokens = normConsulta.split(" ").filter { it.isNotBlank() }
+        val tokensConsulta = todosTokens.filter { it !in STOP_WORDS }.ifEmpty { todosTokens }
         val tokensNombre = normNombre.split(" ").filter { it.isNotBlank() }
 
         var score = 0
 
-        // 1. Coincidencia exacta de la frase completa
         if (normNombre == normConsulta) score += 130
         if (normNombre.startsWith("$normConsulta ") || normNombre == normConsulta) score += 75
         if (normNombre.contains(normConsulta)) score += 50
 
-        // 2. Coincidencia palabra por palabra (sin tildes)
         var coincidenciasExactas = 0
         var coincidenciasPrefijo = 0
 
@@ -157,14 +198,12 @@ class TiendasRepository {
             }
         }
 
-        // 3. Bonus fuerte si contiene TODAS las palabras clave buscadas
         if (tokensConsulta.isNotEmpty() && coincidenciasExactas == tokensConsulta.size) {
             score += 60
         } else if (tokensConsulta.isNotEmpty() && (coincidenciasExactas + coincidenciasPrefijo) == tokensConsulta.size) {
             score += 30
         }
 
-        // 4. Penalización suave a nombres muy largos cuando no hay coincidencia exacta
         if (tokensConsulta.size == 1 && tokensNombre.size > 7 && coincidenciasExactas == 0) {
             score -= 10
         }
@@ -179,7 +218,6 @@ class TiendasRepository {
             Triple(prod, calcularPuntajeRelevancia(prod.nombre, consulta), index)
         }
 
-        // Si la tienda devolvió coincidencias reales (score > 0), descartamos relleno patrocinado irrelevante
         val relevantes = evaluados.filter { it.second > 0 }
         val base = relevantes.ifEmpty { evaluados }
 
@@ -191,19 +229,17 @@ class TiendasRepository {
             .map { it.first }
     }
 
-    // --- NORMALIZACIÓN Y CÁLCULO DE PRECIO POR UNIDAD ---
-
     private fun normalizarEspaciosFinos(texto: String): String {
         return texto
             .replace('\u202F', ' ')
             .replace('\u00A0', ' ')
-            .replace(Regex("""\s+"""), " ")
+            .replace(REGEX_ESPACIOS, " ")
             .trim()
     }
 
     private fun parsearNumeroMedida(raw: String): Double {
         val limpio = normalizarEspaciosFinos(raw)
-        if (Regex("""^\d{1,3}([.,\s]\d{3})+$""").matches(limpio)) {
+        if (REGEX_MILES.matches(limpio)) {
             return limpio.replace(".", "").replace(",", "").replace(" ", "").toDoubleOrNull() ?: 0.0
         }
         return limpio.replace(",", ".").replace(" ", "").toDoubleOrNull() ?: 0.0
@@ -212,14 +248,13 @@ class TiendasRepository {
     private fun calcularPrecioUnidadDesdeNombre(nombre: String, precio: Double): Pair<String, Double>? {
         val limpio = normalizarEspaciosFinos(nombre)
             .lowercase(Locale.getDefault())
-            .replace(Regex("""\bvive\s*x?\s*100\b"""), "vive cien")
-            .replace(Regex("""\b\d+\s*en\s*\d+\b"""), "")
-            .replace(Regex("""\d+(?:[.,]\d+)?\s*%"""), "")
-            .replace(Regex("""\b(?:24|48|72|96)\s*h(?:oras?|rs?)?\b"""), "")
-            .replace(Regex("""\b[1-4]\s*h(?=\s+\d+\s*(?:uds?|unds?|un|rollos?)\b)"""), "")
+            .replace(REGEX_VIVE100, "vive cien")
+            .replace(REGEX_EN_PACK, "")
+            .replace(REGEX_PORCENTAJE, "")
+            .replace(REGEX_HORAS, "")
+            .replace(REGEX_HOJAS_PRE, "")
 
-        val regexParentesis = Regex("""\(\s*(\d+(?:[.,\s]\d+)?)\s*(kg|kilos?|grs?|gramos?|g|ml|mililitros?|l|lt|lts|litros?|mts?|metros?|unds?|unidades?|u|rollos?|hojas?|hjs?)\s*\)""")
-        val matchParentesis = regexParentesis.find(limpio)
+        val matchParentesis = REGEX_PARENTESIS.find(limpio)
         if (matchParentesis != null) {
             val valParen = parsearNumeroMedida(matchParentesis.groupValues[1])
             val unidParen = matchParentesis.groupValues[2]
@@ -229,11 +264,9 @@ class TiendasRepository {
             }
         }
 
-        val regexMedida = Regex("""(\d+(?:[.,]\d+)?)\s*(kg|kilos?|grs?|gramos?|g|ml|mililitros?|l|lt|lts|litros?|cc|mts?|metros?|m)\b""")
-        val matchMedida = regexMedida.find(limpio)
+        val matchMedida = REGEX_MEDIDA.find(limpio)
 
-        val regexSixFour = Regex("""\b(six|four|tri)\s*pack\b""")
-        val matchTextoPack = regexSixFour.find(limpio)?.groupValues?.get(1)
+        val matchTextoPack = REGEX_SIX_FOUR.find(limpio)?.groupValues?.get(1)
         val multTexto = when (matchTextoPack) {
             "six" -> 6.0
             "four" -> 4.0
@@ -241,13 +274,7 @@ class TiendasRepository {
             else -> 1.0
         }
 
-        val regexPack = Regex(
-            """(?:^|\s|[a-z])x\s*(\d+)(?![.,]?\d|\s*(?:kg|kilos?|grs?|gramos?|g|ml|mililitros?|l|lt|lts|litros?|cc|mts?|metros?|m)\b)|""" +
-                    """\b(\d+)\s*(?:x\b|pack\b)|""" +
-                    """\bpack\s*(?:x\s*)?(\d+)\b|""" +
-                    """(?:^|\b|(?<=[a-z]))(\d+)\s*(?:uds?|unds?|un|unidades?|u|latas?|botellas?|rollos?|r|tajadas?|rebanadas?|paq(?:uetes?)?|hojas?|hjs?)\b"""
-        )
-        val matchPack = regexPack.find(limpio)
+        val matchPack = REGEX_PACK.find(limpio)
         val multNumerico = matchPack?.let { m ->
             listOf(m.groupValues[1], m.groupValues[2], m.groupValues[3], m.groupValues[4])
                 .firstOrNull { it.isNotEmpty() }
@@ -269,9 +296,7 @@ class TiendasRepository {
                     )
 
             val packVaAntes = (matchPack != null && matchPack.range.first < matchMedida.range.first) || multTexto > 1.0
-            val packEsConteoInterno = matchPack != null &&
-                    Regex("""(?:uds?|unds?|un|unidades?|u|tajadas?|rebanadas?|hojas?|hjs?)\b""").containsMatchIn(matchPack.value)
-
+            val packEsConteoInterno = matchPack != null && REGEX_CONTEO_INTERNO.containsMatchIn(matchPack.value)
             val esLongitudPorRollo = unidFinal == "m" && cantBase < 100.0
 
             val debeMultiplicar = multiplicador > 1.0 &&
@@ -279,11 +304,7 @@ class TiendasRepository {
                     valor != multiplicador &&
                     (packVaAntes || !packEsConteoInterno || esLongitudPorRollo)
 
-            val totalFinal = if (debeMultiplicar) {
-                cantBase * multiplicador
-            } else {
-                cantBase
-            }
+            val totalFinal = if (debeMultiplicar) cantBase * multiplicador else cantBase
 
             if (totalFinal > 0.0 && unidFinal.isNotEmpty()) {
                 return formatearResultadoUnidad(precio / totalFinal, unidFinal)
@@ -294,8 +315,7 @@ class TiendasRepository {
             return formatearResultadoUnidad(precio / multiplicador, "und")
         }
 
-        val matchHojasSola = Regex("""\b(\d+)\s*h\b""").find(limpio)
-        val cantHojas = matchHojasSola?.groupValues?.get(1)?.toDoubleOrNull() ?: 0.0
+        val cantHojas = REGEX_HOJAS_SOLA.find(limpio)?.groupValues?.get(1)?.toDoubleOrNull() ?: 0.0
         if (cantHojas in 10.0..1000.0) {
             return formatearResultadoUnidad(precio / cantHojas, "und")
         }
@@ -324,8 +344,6 @@ class TiendasRepository {
         return Pair(texto, ppu)
     }
 
-    // --- CONSULTAS MULTI-UBICACIÓN A TIENDAS ---
-
     private fun construirCookieSegmentoD1(regionId: String?): String {
         val regionJson = if (regionId != null) "\"$regionId\"" else "null"
         val payload = """{"campaigns":null,"channel":"1","priceTables":null,"regionId":$regionJson,"utm_campaign":null,"utm_source":null,"utmi_campaign":null,"currencyCode":"COP","currencySymbol":"$","countryCode":"COL","cultureInfo":"es-CO","admin_cultureInfo":"es-CO","channelPrivacy":"public"}"""
@@ -342,9 +360,7 @@ class TiendasRepository {
 
         val unicos = linkedMapOf<String, Producto>()
         for (lista in resultadosPorRegion) {
-            for (prod in lista) {
-                unicos.putIfAbsent(prod.id, prod)
-            }
+            for (prod in lista) unicos.putIfAbsent(prod.id, prod)
         }
 
         if (unicos.isEmpty()) {
@@ -357,7 +373,7 @@ class TiendasRepository {
         val encoded = URLEncoder.encode(termino, "UTF-8")
         val url = "https://www.d1.com.co/$encoded?_q=$encoded&map=ft&__pickRuntime=queryData"
 
-        val request = Request.Builder()
+        val request = okhttp3.Request.Builder()
             .url(url)
             .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
             .header("Accept", "application/json")
@@ -417,9 +433,7 @@ class TiendasRepository {
 
         val unicos = linkedMapOf<String, Producto>()
         for (lista in resultadosPorRegion) {
-            for (prod in lista) {
-                unicos.putIfAbsent(prod.id, prod)
-            }
+            for (prod in lista) unicos.putIfAbsent(prod.id, prod)
         }
 
         if (unicos.isEmpty()) {
@@ -440,7 +454,7 @@ class TiendasRepository {
         val encodedVars = URLEncoder.encode(variablesJson, "UTF-8")
         val url = "https://www.carulla.com/api/graphql?operationName=SearchQuery&variables=$encodedVars"
 
-        val request = Request.Builder()
+        val request = okhttp3.Request.Builder()
             .url(url)
             .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
             .header("Accept", "*/*")
@@ -484,10 +498,9 @@ class TiendasRepository {
 
     private fun buscarOxxoNacional(termino: String): List<Producto> {
         val encoded = URLEncoder.encode(termino, "UTF-8")
-        // Sin userAddressId para consultar todo el catálogo nacional y no un único punto cercano
         val url = "https://prodapimobisoft.oxxodomicilios.com/api/v1/products-search/products?countryId=CO&sortType=asc&sortColumn=&limit=50&offset=0&languageCode=es&search=$encoded"
 
-        val request = Request.Builder()
+        val request = okhttp3.Request.Builder()
             .url(url)
             .header("Accept", "application/json")
             .header("x-request-origin", "web")
@@ -558,8 +571,6 @@ class TiendasRepository {
         }
     }
 
-    // --- OPEN FOOD FACTS (NUTRICIÓN) ---
-
     suspend fun buscarTablaNutricionalPorCodigoBarrasOFF(codigoBarras: String): Map<String, String> =
         withContext(Dispatchers.IO) {
             val codigoLimpio = codigoBarras.filter { it.isDigit() }
@@ -567,15 +578,14 @@ class TiendasRepository {
 
             runCatching {
                 val url = "https://world.openfoodfacts.org/api/v2/product/$codigoLimpio.json?fields=product_name,nutriments,serving_size"
-                val request = Request.Builder()
+                val request = okhttp3.Request.Builder()
                     .url(url)
                     .header("User-Agent", "MercApp-Android/1.0")
                     .build()
 
                 client.newCall(request).execute().use { response ->
                     if (!response.isSuccessful) return@runCatching emptyMap()
-                    val body = response.body.string()
-                    val root = JSONObject(body)
+                    val root = JSONObject(response.body.string())
                     if (root.optInt("status", 0) != 1) return@runCatching emptyMap()
 
                     val productObj = root.optJSONObject("product") ?: return@runCatching emptyMap()
@@ -602,11 +612,8 @@ class TiendasRepository {
         }
 
     suspend fun buscarTablaNutricionalOpenFoodFacts(nombreProducto: String): Map<String, String> = withContext(Dispatchers.IO) {
-        val stopWords = setOf("de", "del", "la", "el", "los", "las", "con", "sin", "para", "por", "en", "y", "a")
-
         fun extraerCantidadNormalizada(texto: String): Pair<Double, String>? {
-            val regex = Regex("""(\d+(?:[.,]\d+)?)\s*(kg|kilos?|grs?|gramos?|g|ml|mililitros?|l|lt|lts|litros?|cc|unds?|unidades?|u)\b""", RegexOption.IGNORE_CASE)
-            val match = regex.find(normalizarEspaciosFinos(texto).lowercase(Locale.getDefault())) ?: return null
+            val match = REGEX_CANTIDAD_OFF.find(normalizarEspaciosFinos(texto).lowercase(Locale.getDefault())) ?: return null
             val valor = parsearNumeroMedida(match.groupValues[1])
             if (valor <= 0.0) return null
             val (cantNorm, unidNorm) = normalizarMedida(valor, match.groupValues[2])
@@ -616,9 +623,9 @@ class TiendasRepository {
         val cantidadTienda = extraerCantidadNormalizada(nombreProducto)
 
         val consultaLimpia = nombreProducto
-            .replace(Regex("""\b\d+(?:[.,]\d+)?\s*(?:kg|kilos?|grs?|gramos?|g|ml|mililitros?|l|lt|lts|litros?|unds?|unidades?|u|pack)\b""", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("""\bx\s*\d+\b""", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("""\s+"""), " ")
+            .replace(REGEX_LIMPIAR_MEDIDA_OFF, "")
+            .replace(REGEX_LIMPIAR_X_OFF, "")
+            .replace(REGEX_ESPACIOS, " ")
             .trim()
             .split(" ")
             .take(4)
@@ -628,16 +635,14 @@ class TiendasRepository {
 
         val palabrasTienda = consultaLimpia
             .lowercase(Locale.getDefault())
-            .split(Regex("""[^\p{L}\p{N}]+"""))
-            .filter { it.length >= 2 && it !in stopWords }
+            .split(REGEX_SPLIT_PALABRAS)
+            .filter { it.length >= 2 && it !in STOP_WORDS }
             .toSet()
-
-        val variantesCriticas = setOf("deslactosada", "deslactosado", "light", "cero", "zero", "integral", "descremada", "semidescremada")
 
         val encoded = URLEncoder.encode(consultaLimpia, "UTF-8")
         val url = "https://co.openfoodfacts.org/cgi/search.pl?search_terms=$encoded&search_simple=1&action=process&json=1&page_size=6&fields=product_name,brands,quantity,nutriments,nutriscore_grade"
 
-        val request = Request.Builder()
+        val request = okhttp3.Request.Builder()
             .url(url)
             .header("User-Agent", "MercApp-Android/1.0")
             .build()
@@ -692,18 +697,16 @@ class TiendasRepository {
 
                     val palabrasOff = "$nombreOff $marcaOff"
                         .lowercase(Locale.getDefault())
-                        .split(Regex("""[^\p{L}\p{N}]+"""))
-                        .filter { it.length >= 2 && it !in stopWords }
+                        .split(REGEX_SPLIT_PALABRAS)
+                        .filter { it.length >= 2 && it !in STOP_WORDS }
                         .toSet()
 
                     var puntaje = 0
                     val coincidencias = palabrasTienda.intersect(palabrasOff).size
                     puntaje += coincidencias * 3
 
-                    for (variante in variantesCriticas) {
-                        val enTienda = variante in palabrasTienda
-                        val enOff = variante in palabrasOff
-                        if (enTienda != enOff) {
+                    for (variante in VARIANTES_CRITICAS) {
+                        if ((variante in palabrasTienda) != (variante in palabrasOff)) {
                             puntaje -= 4
                         }
                     }

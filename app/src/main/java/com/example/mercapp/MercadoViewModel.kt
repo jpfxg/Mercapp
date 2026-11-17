@@ -389,6 +389,7 @@ class MercadoViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun actualizarYGuardar(transform: (UiState) -> UiState) {
+        var estadoParaPersistir: UiState? = null
         _uiState.update { actual ->
             val intermedio = transform(actual)
             val nuevo = if (intermedio.usarPresupuestoRestanteComoFiltro && intermedio.modoBusquedaActivo) {
@@ -403,8 +404,13 @@ class MercadoViewModel(application: Application) : AndroidViewModel(application)
             } else {
                 intermedio
             }
-            storage.guardarTodo(nuevo)
+            estadoParaPersistir = nuevo
             nuevo
+        }
+        estadoParaPersistir?.let { nuevoEstado ->
+            viewModelScope.launch {
+                storage.guardarTodoAsync(nuevoEstado)
+            }
         }
     }
 
@@ -476,7 +482,6 @@ class MercadoViewModel(application: Application) : AndroidViewModel(application)
                 .split(" ")
                 .filter { it.length >= 3 && it !in stopWords }
 
-            // Si la búsqueda compuesta dejó alguna tienda sin resultados, busca por la palabra clave principal sin tildes
             if (palabras.size >= 2) {
                 val tiendasConResultados = resultados.map { it.tienda }.toSet()
                 val tiendasVacias = Tienda.entries.toSet() - tiendasConResultados
@@ -492,14 +497,11 @@ class MercadoViewModel(application: Application) : AndroidViewModel(application)
                                 val nombreNorm = repo.normalizarParaBusqueda(prod.nombre)
                                 palabras.all { p -> nombreNorm.contains(p) }
                             }
-                            exactos.ifEmpty {
+                            if (exactos.isNotEmpty()) {
+                                exactos
+                            } else {
                                 deEsaTienda
-                                    .sortedByDescending {
-                                        repo.calcularPuntajeRelevancia(
-                                            it.nombre,
-                                            query
-                                        )
-                                    }
+                                    .sortedByDescending { repo.calcularPuntajeRelevancia(it.nombre, query) }
                                     .take(6)
                             }
                         }
